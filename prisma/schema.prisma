@@ -1,0 +1,55 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Contestant {
+  id        Int      @id @default(autoincrement())
+  number    Int
+  name      String
+  division  String   // "Male" | "Female"
+  major     String
+  bio       String
+  imageUrl  String
+  voteCount Int      @default(0)
+  votes     Vote[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model VoterCode {
+  id                 Int      @id @default(autoincrement())
+  code               String   @unique
+  isUsedForKing      Boolean  @default(false)
+  isUsedForPrince    Boolean  @default(false)
+  isUsedForMrPopular Boolean  @default(false)
+  isUsedForQueen     Boolean  @default(false)
+  isUsedForPrincess  Boolean  @default(false)
+  isUsedForMsPopular Boolean  @default(false)
+  createdAt          DateTime @default(now())
+  votes              Vote[]
+}
+
+model Vote {
+  id           Int        @id @default(autoincrement())
+  voterCodeId  Int
+  contestantId Int
+  category     String
+  createdAt    DateTime   @default(now())
+
+  voterCode  VoterCode  @relation(fields: [voterCodeId], references: [id], onDelete: Cascade)
+  contestant Contestant @relation(fields: [contestantId], references: [id], onDelete: Cascade)
+
+  @@unique([voterCodeId, category])
+}
+
+model EventSetting {
+  id           Int     @id @default(autoincrement())
+  eventTitle   String  @default("University Fresher Welcome 2026")
+  isVotingOpen Boolean @default(true)
+  showResults  Boolean @default(false)
+}
