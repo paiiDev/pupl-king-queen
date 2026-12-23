@@ -1,4 +1,6 @@
+import { Suspense } from "react";
 import { redirect } from "next/navigation";
+import { io } from "next/cache";
 import { prisma } from "@/lib/db";
 import { isAdminAuthenticated } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
@@ -7,7 +9,32 @@ import AdminDashboardClient from "@/components/AdminDashboardClient";
 
 export const instant = false;
 
-export default async function AdminPage() {
+function AdminLoading() {
+  return (
+    <div className="flex min-h-screen items-center justify-center px-4">
+      <div className="flex flex-col items-center gap-4 text-center">
+        <span className="h-10 w-10 animate-spin rounded-full border-2 border-[#f6c453]/25 border-t-[#f6c453]" />
+        <p className="font-display text-[10px] font-bold uppercase tracking-[0.3em] text-[#f6c453]">
+          Preparing organizer console
+        </p>
+      </div>
+    </div>
+  );
+}
+
+export default function AdminPage() {
+  return (
+    <Suspense fallback={<AdminLoading />}>
+      <AdminContent />
+    </Suspense>
+  );
+}
+
+async function AdminContent() {
+  // Session expiry uses Date.now(), so resolve this at request time instead of
+  // during prerendering (Cache Components blocks synchronous time reads).
+  await io();
+
   if (!(await isAdminAuthenticated())) {
     redirect("/admin/login");
   }
