@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isAdminAuthenticated } from "@/lib/auth";
-import { saveContestantPhoto } from "@/lib/upload";
+import { deleteContestantPhoto, saveContestantPhoto } from "@/lib/upload";
 import { getServerSupabase } from "@/lib/supabase-db";
 
 export async function PUT(
@@ -55,8 +55,10 @@ export async function PUT(
     }
 
     let imageUrl = imageUrlInput || existing.image_url;
+    let uploadedNewPhoto = false;
     if (photoFile instanceof File && photoFile.size > 0) {
       imageUrl = await saveContestantPhoto(photoFile);
+      uploadedNewPhoto = true;
     }
 
     const { data: contestant, error: updateError } = await supabase
@@ -74,7 +76,14 @@ export async function PUT(
       .single();
 
     if (updateError) {
+      if (uploadedNewPhoto) {
+        await deleteContestantPhoto(imageUrl);
+      }
       return NextResponse.json({ error: updateError.message }, { status: 400 });
+    }
+
+    if (uploadedNewPhoto && existing.image_url !== imageUrl) {
+      await deleteContestantPhoto(existing.image_url);
     }
 
     return NextResponse.json({ success: true, contestant });
@@ -100,6 +109,12 @@ export async function DELETE(
   }
 
   const supabase = await getServerSupabase();
+  const { data: existing } = await supabase
+    .from("contestants")
+    .select("image_url")
+    .eq("id", contestantId)
+    .maybeSingle();
+
   const { error } = await supabase
     .from("contestants")
     .delete()
@@ -107,6 +122,10 @@ export async function DELETE(
 
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
+  }
+
+  if (existing?.image_url) {
+    await deleteContestantPhoto(existing.image_url);
   }
 
   return NextResponse.json({ success: true });
