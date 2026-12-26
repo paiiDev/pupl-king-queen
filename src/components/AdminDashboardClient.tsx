@@ -6,6 +6,7 @@ import Link from "next/link";
 import {
   Activity,
   AlertCircle,
+  Archive,
   Check,
   CheckCircle2,
   Crown,
@@ -20,6 +21,7 @@ import {
   Minus,
   Pencil,
   Plus,
+  RotateCcw,
   Settings,
   Ticket,
   Trash2,
@@ -36,15 +38,16 @@ import {
   subscribeToLanguage,
 } from "@/lib/i18n";
 import {
+  downloadFinalResultsCsv,
+  resetForNewEvent,
+} from "@/lib/event-archive-service";
+import {
   type VoterCodeFilter,
   type VoterCodeRecord,
   deleteUnusedVoterCodes,
   deleteVoterCodeById,
   filterVoterCodes,
-  getDeletedVoterCodeIdsSnapshot,
-  getServerDeletedVoterCodeIdsSnapshot,
-  getVoterCodes,
-  subscribeToVoterCodes,
+  normalizeVoterCode,
 } from "@/lib/voter-codes-service";
 
 interface ContestantItem {
@@ -90,7 +93,9 @@ interface AdminDashboardClientProps {
     usedPerTitle: Record<string, number>;
   };
   recentCodes: VoterCodeItem[];
+  codePrefixes?: string[];
   leaderboards: Record<string, LeaderboardEntry[]>;
+  loadError?: string | null;
 }
 
 const FEMALE_TITLE_SET = new Set<string>(FEMALE_TITLES);
@@ -152,7 +157,9 @@ export default function AdminDashboardClient({
   initialContestants,
   stats,
   recentCodes,
+  codePrefixes = [],
   leaderboards,
+  loadError,
 }: AdminDashboardClientProps) {
   const router = useRouter();
   const lang = useSyncExternalStore(
@@ -180,18 +187,24 @@ export default function AdminDashboardClient({
   const [prefix, setPrefix] = useState("UNI");
   const [codeCount, setCodeCount] = useState("50");
   const [generatingCodes, setGeneratingCodes] = useState(false);
+  const [exportPrefix, setExportPrefix] = useState<string>("ALL");
+  const [extraPrefixes, setExtraPrefixes] = useState<string[]>([]);
 
-  const deletedIdsSnapshot = useSyncExternalStore(
-    subscribeToVoterCodes,
-    getDeletedVoterCodeIdsSnapshot,
-    getServerDeletedVoterCodeIdsSnapshot
-  );
+  const activeContestants = initialContestants;
+  const activeStats = stats;
+  const activeLeaderboards = leaderboards;
+
   const voterCodes = useMemo(
-    () => getVoterCodes(recentCodes, deletedIdsSnapshot),
-    [recentCodes, deletedIdsSnapshot]
+    () => recentCodes.map(normalizeVoterCode),
+    [recentCodes]
   );
   const [codeFilter, setCodeFilter] = useState<VoterCodeFilter>("all");
   const [deleteUnusedModalOpen, setDeleteUnusedModalOpen] = useState(false);
+  const [deletingUnused, setDeletingUnused] = useState(false);
+  const [deletingCodeId, setDeletingCodeId] = useState<number | null>(null);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetConfirmText, setResetConfirmText] = useState("");
+  const [resettingEvent, setResettingEvent] = useState(false);
 
   const [toast, setToast] = useState<{
     type: "success" | "error";
@@ -199,16 +212,17 @@ export default function AdminDashboardClient({
   } | null>(null);
 
   useEffect(() => {
-    if (!contestantModalOpen && !deleteUnusedModalOpen) return;
+    if (!contestantModalOpen && !deleteUnusedModalOpen && !resetModalOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setContestantModalOpen(false);
         setDeleteUnusedModalOpen(false);
+        setResetModalOpen(false);
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [contestantModalOpen, deleteUnusedModalOpen]);
+  }, [contestantModalOpen, deleteUnusedModalOpen, resetModalOpen]);
 
   function showToast(type: "success" | "error", message: string) {
     setToast({ type, message });
@@ -329,6 +343,16 @@ export default function AdminDashboardClient({
       });
       const data = await res.json();
       if (res.ok) {
+        const generatedPrefix =
+          typeof data.prefix === "string" && data.prefix
+            ? data.prefix
+            : prefix.trim().toUpperCase();
+        if (generatedPrefix) {
+          setExtraPrefixes((prev) =>
+            prev.includes(generatedPrefix) ? prev : [...prev, generatedPrefix]
+          );
+          setExportPrefix(generatedPrefix);
+        }
         showToast("success", `Generated ${data.createdCount} voter codes.`);
         router.refresh();
       } else {
@@ -338,6 +362,19 @@ export default function AdminDashboardClient({
       setGeneratingCodes(false);
     }
   }
+
+  const availablePrefixes = useMemo(() => {
+    const set = new Set<string>(codePrefixes);
+    for (const p of extraPrefixes) {
+      set.add(p);
+    }
+    return Array.from(set).sort();
+  }, [codePrefixes, extraPrefixes]);
+
+  const exportCsvHref =
+    exportPrefix && exportPrefix !== "ALL"
+      ? `/api/admin/codes/export?prefix=${encodeURIComponent(exportPrefix)}`
+      : "/api/admin/codes/export";
 
   const filteredVoterCodes = useMemo(
     () => filterVoterCodes(voterCodes, codeFilter),
@@ -351,29 +388,72 @@ export default function AdminDashboardClient({
 
   const unusedCodesCount = voterCodes.length - usedCodesCount;
 
-  function handleConfirmDeleteUnusedCodes() {
-    const { deletedCount } = deleteUnusedVoterCodes(voterCodes);
-    setDeleteUnusedModalOpen(false);
-    if (deletedCount > 0) {
-      showToast(
-        "success",
-        `Deleted ${deletedCount} unused voter code${deletedCount === 1 ? "" : "s"}.`
-      );
-    } else {
-      showToast("error", "No unused voter codes to delete.");
+  async function handleConfirmDeleteUnusedCodes() {
+    setDeletingUnused(true);
+    try {
+      const { deletedCount, error } = await deleteUnusedVoterCodes();
+      if (error) {
+        showToast("error", error);
+        return;
+      }
+      setDeleteUnusedModalOpen(false);
+      if (deletedCount > 0) {
+        showToast(
+          "success",
+          `Deleted ${deletedCount} unused voter code${deletedCount === 1 ? "" : "s"}.`
+        );
+        router.refresh();
+      } else {
+        showToast("error", "No unused voter codes to delete.");
+      }
+    } finally {
+      setDeletingUnused(false);
     }
   }
 
-  function handleDeleteSingleCode(vc: VoterCodeRecord) {
-    if (vc.isUsed) return;
-    const { deleted } = deleteVoterCodeById(vc.id, voterCodes);
-    if (deleted) {
-      showToast("success", `Deleted unused code ${vc.code}.`);
+  async function handleDeleteSingleCode(vc: VoterCodeRecord) {
+    if (vc.isUsed || deletingCodeId === vc.id) return;
+    setDeletingCodeId(vc.id);
+    try {
+      const { deleted, error } = await deleteVoterCodeById(vc.id);
+      if (error) {
+        showToast("error", error);
+        return;
+      }
+      if (deleted) {
+        showToast("success", `Deleted unused code ${vc.code}.`);
+        router.refresh();
+      }
+    } finally {
+      setDeletingCodeId(null);
+    }
+  }
+
+  function handleExportFinalResults() {
+    downloadFinalResultsCsv(activeContestants, activeLeaderboards);
+    showToast("success", t.exportSuccessToast);
+  }
+
+  async function handleConfirmResetEvent() {
+    if (resetConfirmText.trim() !== "RESET") return;
+    setResettingEvent(true);
+    try {
+      const { success, error } = await resetForNewEvent();
+      if (!success) {
+        showToast("error", error || "Failed to reset event data.");
+        return;
+      }
+      setResetModalOpen(false);
+      setResetConfirmText("");
+      showToast("success", t.resetSuccessToast);
+      router.refresh();
+    } finally {
+      setResettingEvent(false);
     }
   }
 
   const totalUsed = ALL_TITLES.reduce(
-    (sum, title) => sum + (stats.usedPerTitle[title] ?? 0),
+    (sum, title) => sum + (activeStats.usedPerTitle[title] ?? 0),
     0
   );
 
@@ -382,7 +462,7 @@ export default function AdminDashboardClient({
     rows: LeaderboardEntry[];
     votes: number;
   } | null>((best, title) => {
-    const rows = leaderboards[title] ?? [];
+    const rows = activeLeaderboards[title] ?? [];
     const votes = rows.reduce((sum, row) => sum + row.votes, 0);
     if (!best || votes > best.votes) return { title, rows, votes };
     return best;
@@ -505,6 +585,25 @@ export default function AdminDashboardClient({
       )}
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6 lg:px-8 lg:py-10">
+        {loadError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-400/35 bg-rose-500/15 px-4 py-3 text-sm text-rose-100"
+          >
+            <div className="flex items-center gap-2.5">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-300" />
+              <span>Failed to load dashboard data from Supabase: {loadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => router.refresh()}
+              className="rounded-full border border-rose-300/35 bg-rose-500/20 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500/30 cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         {/* Page intro */}
         <section className="animate-fade-up flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div>
@@ -521,7 +620,7 @@ export default function AdminDashboardClient({
           <div className="hidden items-center gap-2 sm:flex">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-[#c7d2ea]">
               <Users className="h-3.5 w-3.5 text-[#f6c453]" />
-              {initialContestants.length} {t.contestantsCount}
+              {activeContestants.length} {t.contestantsCount}
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-[#c7d2ea]">
               <Trophy className="h-3.5 w-3.5 text-[#f6c453]" />
@@ -546,7 +645,7 @@ export default function AdminDashboardClient({
               </span>
             </div>
             <div className="mt-3 font-display text-4xl font-bold text-white">
-              {stats.totalVotes}
+              {activeStats.totalVotes}
             </div>
             <p className="mt-1.5 text-xs text-[#8d9cbd]">
               {t.acrossTitles}
@@ -567,7 +666,7 @@ export default function AdminDashboardClient({
               </span>
             </div>
             <div className="mt-3 font-display text-4xl font-bold text-white">
-              {stats.totalCodes}
+              {activeStats.totalCodes}
             </div>
             <p className="mt-1.5 text-xs text-[#8d9cbd]">
               {totalUsed} {t.ballotsRedeemed}
@@ -676,16 +775,16 @@ export default function AdminDashboardClient({
               </div>
             </div>
             <span className="rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 font-mono text-[11px] text-[#c7d2ea]">
-              {totalUsed} / {stats.totalCodes * ALL_TITLES.length} {t.ballotsUnit}
+              {totalUsed} / {activeStats.totalCodes * ALL_TITLES.length} {t.ballotsUnit}
             </span>
           </div>
 
           <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
             {ALL_TITLES.map((title) => {
-              const used = stats.usedPerTitle[title] ?? 0;
+              const used = activeStats.usedPerTitle[title] ?? 0;
               const pct =
-                stats.totalCodes > 0
-                  ? Math.min(100, Math.round((used / stats.totalCodes) * 100))
+                activeStats.totalCodes > 0
+                  ? Math.min(100, Math.round((used / activeStats.totalCodes) * 100))
                   : 0;
               const female = FEMALE_TITLE_SET.has(title);
               return (
@@ -804,13 +903,28 @@ export default function AdminDashboardClient({
                   </h2>
                 </div>
               </div>
-              <a
-                href="/api/admin/codes/export"
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs font-semibold text-[#e7ecf7] transition hover:border-[#f6c453]/40 hover:bg-[#f6c453]/10 hover:text-[#ffe08a]"
-              >
-                <Download className="h-3.5 w-3.5" />
-                {t.exportCsv}
-              </a>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Export prefix filter"
+                  value={exportPrefix}
+                  onChange={(e) => setExportPrefix(e.target.value)}
+                  className="rounded-full border border-white/10 bg-[#030918]/80 px-3 py-2 font-mono text-xs font-semibold text-[#e7ecf7] transition focus:border-[#f6c453]/50 focus:outline-none [&>option]:bg-[#071431] [&>option]:text-white cursor-pointer"
+                >
+                  <option value="ALL">{t.allPrefixes}</option>
+                  {availablePrefixes.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+                <a
+                  href={exportCsvHref}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs font-semibold text-[#e7ecf7] transition hover:border-[#f6c453]/40 hover:bg-[#f6c453]/10 hover:text-[#ffe08a]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {t.exportCsv}
+                </a>
+              </div>
             </div>
 
             <form
@@ -857,7 +971,7 @@ export default function AdminDashboardClient({
               <p className="flex items-center gap-2">
                 <Ticket className="h-3.5 w-3.5 shrink-0 text-[#f6c453]" />
                 <span>
-                  <span className="font-semibold text-white">{stats.totalCodes}</span>{" "}
+                  <span className="font-semibold text-white">{activeStats.totalCodes}</span>{" "}
                   {t.codesIssuedTotal}
                 </span>
               </p>
@@ -893,7 +1007,7 @@ export default function AdminDashboardClient({
 
           <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
             {ALL_TITLES.map((title) => {
-              const rows = leaderboards[title] ?? [];
+              const rows = activeLeaderboards[title] ?? [];
               const female = FEMALE_TITLE_SET.has(title);
               const TitleIcon = female ? Gem : Crown;
               const total = rows.reduce((sum, row) => sum + row.votes, 0);
@@ -992,7 +1106,7 @@ export default function AdminDashboardClient({
                 <h2 className="font-serif text-2xl font-bold text-white">
                   {t.contestantsHeading}{" "}
                   <span className="font-sans text-base font-semibold text-[#8d9cbd]">
-                    ({initialContestants.length})
+                    ({activeContestants.length})
                   </span>
                 </h2>
               </div>
@@ -1019,7 +1133,7 @@ export default function AdminDashboardClient({
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.06]">
-                {initialContestants.map((c) => {
+                {activeContestants.map((c) => {
                   const female = c.division === "Female";
                   return (
                     <tr key={c.id} className="transition hover:bg-white/[0.03]">
@@ -1241,7 +1355,7 @@ export default function AdminDashboardClient({
                     <td className="py-3 text-right">
                       <button
                         type="button"
-                        disabled={vc.isUsed}
+                        disabled={vc.isUsed || deletingCodeId === vc.id}
                         onClick={() => handleDeleteSingleCode(vc)}
                         title={
                           vc.isUsed
@@ -1278,7 +1392,129 @@ export default function AdminDashboardClient({
             </table>
           </div>
         </section>
+
+        {/* Event Archive & Reset */}
+        <section className="panel p-5 sm:p-6">
+          <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-[#f6c453]/25 bg-[#f6c453]/10 text-[#f6c453]">
+                <Archive className="h-5 w-5" />
+              </span>
+              <div>
+                <p className="font-display text-[10px] font-bold uppercase tracking-[0.28em] text-[#f6c453]">
+                  {t.archiveEyebrow}
+                </p>
+                <h2 className="font-serif text-2xl font-bold text-white">
+                  {t.archiveTitle}
+                </h2>
+                <p className="mt-1 text-xs text-[#8d9cbd]">{t.archiveSub}</p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleExportFinalResults}
+                className="inline-flex items-center gap-2 rounded-2xl border border-[#f6c453]/35 bg-[#f6c453]/10 px-4 py-2.5 text-sm font-semibold text-[#ffe08a] transition hover:bg-[#f6c453]/20 cursor-pointer"
+              >
+                <Download className="h-4 w-4" />
+                {t.exportFinalResults}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setResetConfirmText("");
+                  setResetModalOpen(true);
+                }}
+                className="inline-flex items-center gap-2 rounded-2xl border border-rose-400/35 bg-rose-500/15 px-4 py-2.5 text-sm font-semibold text-rose-200 transition hover:bg-rose-500/25 cursor-pointer"
+              >
+                <RotateCcw className="h-4 w-4" />
+                {t.resetForNewEvent}
+              </button>
+            </div>
+          </div>
+        </section>
       </main>
+
+      {/* Reset for New Event Confirmation Modal */}
+      {resetModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.resetModalTitle}
+          onClick={() => setResetModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#02060f]/80 p-4 backdrop-blur-md"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="animate-pop relative my-auto w-full max-w-md overflow-hidden rounded-[28px] border border-white/10 bg-gradient-to-b from-[#0c2152] via-[#071636] to-[#050f28] shadow-[0_40px_120px_-20px_rgba(0,0,0,0.9)]"
+          >
+            <div className="flex items-center justify-between gap-4 border-b border-white/10 px-6 py-5">
+              <div className="flex items-center gap-3">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-rose-400/30 bg-rose-500/15 text-rose-300">
+                  <RotateCcw className="h-5 w-5" />
+                </span>
+                <div>
+                  <p className="font-display text-[10px] font-bold uppercase tracking-[0.28em] text-rose-300">
+                    {t.resetModalEyebrow}
+                  </p>
+                  <h3 className="font-serif text-xl font-bold text-white">
+                    {t.resetModalTitle}
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetModalOpen(false)}
+                aria-label="Close"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/10 text-[#a9b6d4] transition hover:border-white/30 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 px-6 py-6">
+              <p className="text-sm leading-relaxed text-[#cbd5e1]">
+                {t.resetModalWarning}
+              </p>
+
+              <div>
+                <label htmlFor="resetConfirmInput" className={labelClass}>
+                  {t.resetTypeLabel}
+                </label>
+                <input
+                  id="resetConfirmInput"
+                  type="text"
+                  value={resetConfirmText}
+                  onChange={(e) => setResetConfirmText(e.target.value)}
+                  placeholder={t.resetPlaceholder}
+                  autoComplete="off"
+                  className={`${fieldClass} font-mono uppercase tracking-wider`}
+                />
+              </div>
+
+              <div className="flex flex-col-reverse gap-2.5 pt-2 sm:flex-row sm:justify-end">
+                <button
+                  type="button"
+                  onClick={() => setResetModalOpen(false)}
+                  className="rounded-2xl border border-white/10 bg-white/[0.04] px-5 py-3 text-sm font-semibold text-[#f8f5ee] transition hover:bg-white/10 cursor-pointer"
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="button"
+                  disabled={resetConfirmText.trim() !== "RESET" || resettingEvent}
+                  onClick={handleConfirmResetEvent}
+                  className="inline-flex items-center justify-center gap-2 rounded-2xl border border-rose-400/40 bg-rose-500/20 px-6 py-3 text-sm font-bold text-rose-100 transition hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  {resettingEvent ? t.saving : t.resetConfirmBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Delete Unused Codes Confirmation Modal */}
       {deleteUnusedModalOpen && (
@@ -1342,11 +1578,12 @@ export default function AdminDashboardClient({
                 </button>
                 <button
                   type="button"
+                  disabled={deletingUnused}
                   onClick={handleConfirmDeleteUnusedCodes}
-                  className="inline-flex items-center justify-center gap-2 rounded-2xl border border-rose-400/40 bg-rose-500/20 px-6 py-3 text-sm font-bold text-rose-100 transition hover:bg-rose-500/30 cursor-pointer"
+                  className="inline-flex items-center justify-center gap-2 rounded-2xl border border-rose-400/40 bg-rose-500/20 px-6 py-3 text-sm font-bold text-rose-100 transition hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
                 >
                   <Trash2 className="h-4 w-4" />
-                  {t.deleteUnusedCodes}
+                  {deletingUnused ? t.saving : t.deleteUnusedCodes}
                 </button>
               </div>
             </div>

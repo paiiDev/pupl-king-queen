@@ -1,6 +1,9 @@
 import type { Metadata, Viewport } from "next";
-import { Plus_Jakarta_Sans, Playfair_Display, JetBrains_Mono, Cinzel } from "next/font/google";
+import { Plus_Jakarta_Sans, Playfair_Display, JetBrains_Mono, Cinzel, Geist } from "next/font/google";
 import "./globals.css";
+import { cn } from "@/lib/utils";
+
+const geist = Geist({subsets:['latin'],variable:'--font-sans'});
 
 const plusJakarta = Plus_Jakarta_Sans({
   variable: "--font-jakarta",
@@ -41,7 +44,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html
       lang="en"
-      className={`${plusJakarta.variable} ${playfair.variable} ${jetbrainsMono.variable} ${cinzel.variable} h-full antialiased`}
+      className={cn("h-full", "antialiased", plusJakarta.variable, playfair.variable, jetbrainsMono.variable, cinzel.variable, "font-sans", geist.variable)}
     >
       <body className="min-h-full flex flex-col bg-[#040b1e] text-[#f8f5ee]">
         {children}

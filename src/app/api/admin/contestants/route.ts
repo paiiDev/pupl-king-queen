@@ -1,17 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
 import { isAdminAuthenticated } from "@/lib/auth";
 import { saveContestantPhoto } from "@/lib/upload";
+import { getServerSupabase } from "@/lib/supabase-db";
 
 export async function GET() {
   if (!(await isAdminAuthenticated())) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const contestants = await prisma.contestant.findMany({
-    orderBy: [{ division: "asc" }, { number: "asc" }],
-  });
-  return NextResponse.json({ contestants });
+  const supabase = await getServerSupabase();
+  const { data: contestants, error } = await supabase
+    .from("contestants")
+    .select("*")
+    .order("division", { ascending: true })
+    .order("number", { ascending: true });
+
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 500 });
+  }
+
+  return NextResponse.json({ contestants: contestants ?? [] });
 }
 
 export async function POST(request: NextRequest) {
@@ -37,7 +45,10 @@ export async function POST(request: NextRequest) {
       !major
     ) {
       return NextResponse.json(
-        { error: "Number, name, valid division (Male/Female), and major are required." },
+        {
+          error:
+            "Number, name, valid division (Male/Female), and major are required.",
+        },
         { status: 400 }
       );
     }
@@ -47,16 +58,23 @@ export async function POST(request: NextRequest) {
       imageUrl = await saveContestantPhoto(photoFile);
     }
 
-    const contestant = await prisma.contestant.create({
-      data: {
+    const supabase = await getServerSupabase();
+    const { data: contestant, error } = await supabase
+      .from("contestants")
+      .insert({
         number,
         name,
         division,
         major,
         bio,
-        imageUrl,
-      },
-    });
+        image_url: imageUrl,
+      })
+      .select("*")
+      .single();
+
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
 
     return NextResponse.json({ success: true, contestant }, { status: 201 });
   } catch (error) {

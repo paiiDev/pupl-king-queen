@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
   ADMIN_COOKIE_NAME,
@@ -5,12 +6,19 @@ import {
   getAdminPassword,
 } from "@/lib/auth";
 
+function safePasswordEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
     const password = typeof body?.password === "string" ? body.password : "";
 
-    if (!password || password !== getAdminPassword()) {
+    if (!password || !safePasswordEqual(password, getAdminPassword())) {
       return NextResponse.json(
         { success: false, message: "Invalid admin password." },
         { status: 401 }

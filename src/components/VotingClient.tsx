@@ -28,6 +28,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
+  ALL_TITLES,
   MALE_TITLES,
   FEMALE_TITLES,
   type AwardTitle,
@@ -57,6 +58,7 @@ interface VotingClientProps {
   isVotingOpen: boolean;
   showResults: boolean;
   contestants: PublicContestant[];
+  loadError?: string | null;
 }
 
 const TITLE_META: Record<AwardTitle, { icon: LucideIcon; blurb: string }> = {
@@ -152,6 +154,7 @@ export default function VotingClient({
   isVotingOpen,
   showResults,
   contestants,
+  loadError,
 }: VotingClientProps) {
   const router = useRouter();
   const lang = useSyncExternalStore(
@@ -423,6 +426,29 @@ export default function VotingClient({
       </header>
 
       <main className="flex-1">
+        {loadError && (
+          <div className="mx-auto max-w-7xl px-4 pt-6 sm:px-6 lg:px-8">
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-400/35 bg-rose-500/15 px-4 py-3 text-sm text-rose-100"
+            >
+              <div className="flex items-center gap-2.5">
+                <AlertCircle className="h-4 w-4 shrink-0 text-rose-300" />
+                <span>
+                  Unable to load data from Supabase: {loadError}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => router.refresh()}
+                className="rounded-full border border-rose-300/35 bg-rose-500/20 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500/30 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Hero */}
         <section className="relative overflow-hidden">
           <div aria-hidden className="pointer-events-none absolute inset-0">
@@ -725,6 +751,89 @@ export default function VotingClient({
             </div>
           </div>
         </section>
+
+        {/* Official Winners (shown when voting is closed and results are published) */}
+        {!isVotingOpen && showResults && (
+          <section
+            id="winners"
+            className="relative mx-auto max-w-7xl scroll-mt-24 px-4 pb-14 sm:px-6 lg:px-8 lg:pb-20"
+          >
+            <SectionHeading
+              eyebrow={t.candidates.winnersEyebrow}
+              title={t.candidates.winnersTitle}
+              subtitle={t.candidates.winnersSub}
+            />
+
+            <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {ALL_TITLES.map((title) => {
+                const isFemale = (FEMALE_TITLES as readonly string[]).includes(title);
+                const theme = themeFor(isFemale ? "Female" : "Male");
+                const TitleIcon = TITLE_META[title].icon;
+                const eligible = contestants.filter(
+                  (c) => c.division === (isFemale ? "Female" : "Male")
+                );
+                let topVotes = 0;
+                for (const c of eligible) {
+                  const count = c.titleCounts[title] ?? 0;
+                  if (count > topVotes) topVotes = count;
+                }
+                const winners =
+                  topVotes > 0
+                    ? eligible.filter((c) => (c.titleCounts[title] ?? 0) === topVotes)
+                    : [];
+
+                return (
+                  <div
+                    key={title}
+                    className={`rounded-[24px] border border-white/10 bg-gradient-to-b from-[#0c2153]/90 to-[#050f28]/95 p-4 ${theme.cardHover}`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`inline-flex items-center gap-1.5 font-display text-xs font-bold uppercase tracking-[0.16em] ${theme.label}`}
+                      >
+                        <TitleIcon className="h-4 w-4" />
+                        {title}
+                      </span>
+                      {winners.length > 0 && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-0.5 font-mono text-[11px] font-semibold text-white">
+                          <Trophy className={`h-3 w-3 ${theme.label}`} />
+                          {topVotes}
+                          {winners.length > 1 ? ` · ${t.candidates.winnersTie}` : ""}
+                        </span>
+                      )}
+                    </div>
+
+                    {winners.length === 0 ? (
+                      <p className="mt-4 text-sm text-[#8d9cbd]">
+                        {t.candidates.winnersNoVotes}
+                      </p>
+                    ) : (
+                      <div className="mt-4 space-y-3">
+                        {winners.map((w) => (
+                          <div key={w.id} className="flex items-center gap-3.5">
+                            <img
+                              src={w.imageUrl}
+                              alt={w.name}
+                              className="h-14 w-14 shrink-0 rounded-2xl border border-white/15 object-cover object-top"
+                            />
+                            <div className="min-w-0">
+                              <p className={`font-mono text-[11px] font-bold ${theme.label}`}>
+                                #{String(w.number).padStart(2, "0")} · {w.major}
+                              </p>
+                              <h3 className="truncate font-serif text-lg font-bold text-white">
+                                {w.name}
+                              </h3>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* Candidates */}
         <section

@@ -1,10 +1,9 @@
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { io } from "next/cache";
-import { prisma } from "@/lib/db";
 import { isAdminAuthenticated } from "@/lib/auth";
-import { ensureSeeded } from "@/lib/seed";
 import { ALL_TITLES } from "@/lib/award-titles";
+import { fetchAllRows, getServerSupabase } from "@/lib/supabase-db";
 import AdminDashboardClient from "@/components/AdminDashboardClient";
 
 export const instant = false;
@@ -31,73 +30,127 @@ export default function AdminPage() {
 }
 
 async function AdminContent() {
-  // Session expiry uses Date.now(), so resolve this at request time instead of
-  // during prerendering (Cache Components blocks synchronous time reads).
   await io();
 
   if (!(await isAdminAuthenticated())) {
     redirect("/admin/login");
   }
 
-  await ensureSeeded();
+  const supabase = await getServerSupabase();
 
   const [
-    settings,
-    contestants,
-    totalVotes,
-    totalCodes,
-    recentCodes,
-    groupedVotes,
-    kingUsed,
-    princeUsed,
-    mrPopularUsed,
-    queenUsed,
-    princessUsed,
-    msPopularUsed,
+    settingsRes,
+    contestantsRes,
+    votesRes,
+    codesRes,
+    recentCodesRes,
+    kingUsedRes,
+    princeUsedRes,
+    mrPopularUsedRes,
+    queenUsedRes,
+    princessUsedRes,
+    msPopularUsedRes,
   ] = await Promise.all([
-    prisma.eventSetting.findFirst(),
-    prisma.contestant.findMany({
-      orderBy: [{ division: "asc" }, { number: "asc" }],
-    }),
-    prisma.vote.count(),
-    prisma.voterCode.count(),
-    prisma.voterCode.findMany({
-      orderBy: { id: "desc" },
-      take: 25,
-    }),
-    prisma.vote.groupBy({
-      by: ["contestantId", "category"],
-      _count: { id: true },
-    }),
-    prisma.voterCode.count({ where: { isUsedForKing: true } }),
-    prisma.voterCode.count({ where: { isUsedForPrince: true } }),
-    prisma.voterCode.count({ where: { isUsedForMrPopular: true } }),
-    prisma.voterCode.count({ where: { isUsedForQueen: true } }),
-    prisma.voterCode.count({ where: { isUsedForPrincess: true } }),
-    prisma.voterCode.count({ where: { isUsedForMsPopular: true } }),
+    supabase.from("event_settings").select("*").limit(1).maybeSingle(),
+    supabase
+      .from("contestants")
+      .select("*")
+      .order("division", { ascending: true })
+      .order("number", { ascending: true }),
+    fetchAllRows<{ contestant_id: number; category: string }>((from, to) =>
+      supabase.from("votes").select("contestant_id, category").range(from, to)
+    ),
+    fetchAllRows<{ code: string }>((from, to) =>
+      supabase.from("voter_codes").select("code").range(from, to)
+    ),
+    supabase
+      .from("voter_codes")
+      .select("*")
+      .order("id", { ascending: false })
+      .limit(25),
+    supabase
+      .from("voter_codes")
+      .select("id", { count: "exact", head: true })
+      .eq("is_used_for_king", true),
+    supabase
+      .from("voter_codes")
+      .select("id", { count: "exact", head: true })
+      .eq("is_used_for_prince", true),
+    supabase
+      .from("voter_codes")
+      .select("id", { count: "exact", head: true })
+      .eq("is_used_for_mr_popular", true),
+    supabase
+      .from("voter_codes")
+      .select("id", { count: "exact", head: true })
+      .eq("is_used_for_queen", true),
+    supabase
+      .from("voter_codes")
+      .select("id", { count: "exact", head: true })
+      .eq("is_used_for_princess", true),
+    supabase
+      .from("voter_codes")
+      .select("id", { count: "exact", head: true })
+      .eq("is_used_for_ms_popular", true),
   ]);
 
-  const contestantMap = new Map(contestants.map((c) => [c.id, c]));
+  const loadError =
+    settingsRes.error?.message ||
+    contestantsRes.error?.message ||
+    votesRes.error ||
+    codesRes.error ||
+    recentCodesRes.error?.message ||
+    null;
 
+  const settings = settingsRes.data;
+  const rawContestants = contestantsRes.data ?? [];
+  const contestants = rawContestants.map((c) => ({
+    id: c.id,
+    number: c.number,
+    name: c.name,
+    division: c.division,
+    major: c.major,
+    bio: c.bio,
+    imageUrl: c.image_url,
+    voteCount: c.vote_count,
+  }));
+
+  const contestantMap = new Map(contestants.map((c) => [c.id, c]));
   const leaderboards: Record<
     string,
-    Array<{ id: number; number: number; name: string; major: string; votes: number }>
+    Array<{
+      id: number;
+      number: number;
+      name: string;
+      major: string;
+      votes: number;
+    }>
   > = {};
 
   for (const title of ALL_TITLES) {
     leaderboards[title] = [];
   }
 
-  for (const row of groupedVotes) {
-    const c = contestantMap.get(row.contestantId);
+  const countsByContestantCategory = new Map<string, number>();
+  for (const row of votesRes.data ?? []) {
+    const key = `${row.contestant_id}::${row.category}`;
+    countsByContestantCategory.set(
+      key,
+      (countsByContestantCategory.get(key) ?? 0) + 1
+    );
+  }
+
+  for (const [key, count] of countsByContestantCategory.entries()) {
+    const [cidStr, category] = key.split("::");
+    const c = contestantMap.get(Number(cidStr));
     if (!c) continue;
-    if (!leaderboards[row.category]) leaderboards[row.category] = [];
-    leaderboards[row.category].push({
+    if (!leaderboards[category]) leaderboards[category] = [];
+    leaderboards[category].push({
       id: c.id,
       number: c.number,
       name: c.name,
       major: c.major,
-      votes: row._count.id,
+      votes: count,
     });
   }
 
@@ -105,39 +158,54 @@ async function AdminContent() {
     leaderboards[title].sort((a, b) => b.votes - a.votes);
   }
 
+  const allCodeStrings = codesRes.data ?? [];
+  const codePrefixes = Array.from(
+    new Set(
+      allCodeStrings
+        .map((c) => {
+          const dashIdx = c.code.lastIndexOf("-");
+          return dashIdx > 0 ? c.code.slice(0, dashIdx) : "";
+        })
+        .filter(Boolean)
+    )
+  ).sort();
+
   const usedPerTitle = {
-    King: kingUsed,
-    Prince: princeUsed,
-    "Mr. Popular": mrPopularUsed,
-    Queen: queenUsed,
-    Princess: princessUsed,
-    "Ms. Popular": msPopularUsed,
+    King: kingUsedRes.count ?? 0,
+    Prince: princeUsedRes.count ?? 0,
+    "Mr. Popular": mrPopularUsedRes.count ?? 0,
+    Queen: queenUsedRes.count ?? 0,
+    Princess: princessUsedRes.count ?? 0,
+    "Ms. Popular": msPopularUsedRes.count ?? 0,
   };
 
   return (
     <AdminDashboardClient
       initialSettings={{
-        eventTitle: settings?.eventTitle ?? "University Fresher Welcome 2026",
-        isVotingOpen: settings?.isVotingOpen ?? true,
-        showResults: settings?.showResults ?? false,
+        eventTitle: settings?.event_title ?? "University Fresher Welcome 2027",
+        isVotingOpen: settings?.is_voting_open ?? true,
+        showResults: settings?.show_results ?? false,
       }}
       initialContestants={contestants}
       stats={{
-        totalVotes,
-        totalCodes,
+        totalVotes: votesRes.data?.length ?? 0,
+        totalCodes: allCodeStrings.length,
         usedPerTitle,
       }}
-      recentCodes={recentCodes.map((c) => ({
+      recentCodes={(recentCodesRes.data ?? []).map((c) => ({
         id: c.id,
         code: c.code,
-        isUsedForKing: c.isUsedForKing,
-        isUsedForPrince: c.isUsedForPrince,
-        isUsedForMrPopular: c.isUsedForMrPopular,
-        isUsedForQueen: c.isUsedForQueen,
-        isUsedForPrincess: c.isUsedForPrincess,
-        isUsedForMsPopular: c.isUsedForMsPopular,
+        isUsedForKing: c.is_used_for_king,
+        isUsedForPrince: c.is_used_for_prince,
+        isUsedForMrPopular: c.is_used_for_mr_popular,
+        isUsedForQueen: c.is_used_for_queen,
+        isUsedForPrincess: c.is_used_for_princess,
+        isUsedForMsPopular: c.is_used_for_ms_popular,
+        isUsed: c.is_used,
       }))}
+      codePrefixes={codePrefixes}
       leaderboards={leaderboards}
+      loadError={loadError}
     />
   );
 }

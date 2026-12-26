@@ -1,31 +1,57 @@
-import { prisma } from "@/lib/db";
-import { ensureSeeded } from "@/lib/seed";
+import { Suspense } from "react";
+import { io } from "next/cache";
+import { fetchAllRows, getServerSupabase } from "@/lib/supabase-db";
 import VotingClient, { type PublicContestant } from "@/components/VotingClient";
 
 export const instant = false;
 
-export default async function HomePage() {
-  await ensureSeeded();
+export default function HomePage() {
+  return (
+    <Suspense>
+      <HomeContent />
+    </Suspense>
+  );
+}
 
-  const [settings, contestants] = await Promise.all([
-    prisma.eventSetting.findFirst(),
-    prisma.contestant.findMany({
-      orderBy: [{ division: "asc" }, { number: "asc" }],
-    }),
+async function HomeContent() {
+  await io();
+  const supabase = await getServerSupabase();
+
+  const [settingsRes, contestantsRes] = await Promise.all([
+    supabase.from("event_settings").select("*").limit(1).maybeSingle(),
+    supabase
+      .from("contestants")
+      .select("*")
+      .order("division", { ascending: true })
+      .order("number", { ascending: true }),
   ]);
 
-  const showResults = settings?.showResults ?? false;
-  const titleCountsMap = new Map<number, Record<string, number>>();
+  const loadError =
+    settingsRes.error?.message || contestantsRes.error?.message || null;
 
-  if (showResults) {
-    const grouped = await prisma.vote.groupBy({
-      by: ["contestantId", "category"],
-      _count: { id: true },
-    });
-    for (const row of grouped) {
-      const existing = titleCountsMap.get(row.contestantId) ?? {};
-      existing[row.category] = row._count.id;
-      titleCountsMap.set(row.contestantId, existing);
+  const settings = settingsRes.data;
+  const contestants = contestantsRes.data ?? [];
+  const showResults = settings?.show_results ?? false;
+
+  const titleCountsMap = new Map<number, Record<string, number>>();
+  let votesError: string | null = null;
+
+  if (showResults && !loadError) {
+    const votesRes = await fetchAllRows<{
+      contestant_id: number;
+      category: string;
+    }>((from, to) =>
+      supabase.from("votes").select("contestant_id, category").range(from, to)
+    );
+
+    if (votesRes.error) {
+      votesError = votesRes.error;
+    } else {
+      for (const row of votesRes.data) {
+        const existing = titleCountsMap.get(row.contestant_id) ?? {};
+        existing[row.category] = (existing[row.category] ?? 0) + 1;
+        titleCountsMap.set(row.contestant_id, existing);
+      }
     }
   }
 
@@ -36,17 +62,18 @@ export default async function HomePage() {
     division: c.division,
     major: c.major,
     bio: c.bio,
-    imageUrl: c.imageUrl,
-    voteCount: c.voteCount,
+    imageUrl: c.image_url,
+    voteCount: c.vote_count,
     titleCounts: titleCountsMap.get(c.id) ?? {},
   }));
 
   return (
     <VotingClient
-      eventTitle={settings?.eventTitle ?? "University Fresher Welcome 2026"}
-      isVotingOpen={settings?.isVotingOpen ?? true}
+      eventTitle={settings?.event_title ?? "University Fresher Welcome 2027"}
+      isVotingOpen={settings?.is_voting_open ?? true}
       showResults={showResults}
       contestants={publicContestants}
+      loadError={loadError || votesError}
     />
   );
 }

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
 import { isAdminAuthenticated } from "@/lib/auth";
 import { saveContestantPhoto } from "@/lib/upload";
+import { getServerSupabase } from "@/lib/supabase-db";
 
 export async function PUT(
   request: NextRequest,
@@ -18,9 +18,16 @@ export async function PUT(
   }
 
   try {
-    const existing = await prisma.contestant.findUnique({
-      where: { id: contestantId },
-    });
+    const supabase = await getServerSupabase();
+    const { data: existing, error: fetchError } = await supabase
+      .from("contestants")
+      .select("*")
+      .eq("id", contestantId)
+      .maybeSingle();
+
+    if (fetchError) {
+      return NextResponse.json({ error: fetchError.message }, { status: 500 });
+    }
     if (!existing) {
       return NextResponse.json({ error: "Contestant not found" }, { status: 404 });
     }
@@ -47,15 +54,28 @@ export async function PUT(
       );
     }
 
-    let imageUrl = imageUrlInput || existing.imageUrl;
+    let imageUrl = imageUrlInput || existing.image_url;
     if (photoFile instanceof File && photoFile.size > 0) {
       imageUrl = await saveContestantPhoto(photoFile);
     }
 
-    const contestant = await prisma.contestant.update({
-      where: { id: contestantId },
-      data: { number, name, division, major, bio, imageUrl },
-    });
+    const { data: contestant, error: updateError } = await supabase
+      .from("contestants")
+      .update({
+        number,
+        name,
+        division,
+        major,
+        bio,
+        image_url: imageUrl,
+      })
+      .eq("id", contestantId)
+      .select("*")
+      .single();
+
+    if (updateError) {
+      return NextResponse.json({ error: updateError.message }, { status: 400 });
+    }
 
     return NextResponse.json({ success: true, contestant });
   } catch (error) {
@@ -79,9 +99,15 @@ export async function DELETE(
     return NextResponse.json({ error: "Invalid ID" }, { status: 400 });
   }
 
-  await prisma.contestant.delete({
-    where: { id: contestantId },
-  });
+  const supabase = await getServerSupabase();
+  const { error } = await supabase
+    .from("contestants")
+    .delete()
+    .eq("id", contestantId);
+
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 500 });
+  }
 
   return NextResponse.json({ success: true });
 }
